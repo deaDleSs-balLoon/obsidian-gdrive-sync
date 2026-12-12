@@ -14,6 +14,7 @@ import {
 
 import axios from "axios";
 import ShortUniqueId from "short-unique-id";
+import { DiagnosticLogger, isDiagnosticLogPath } from "./diagnostic-logger";
 import {
 	deleteFile,
 	getFile,
@@ -138,6 +139,7 @@ interface driveValues {
 	blacklistPaths: string[];
 	forceFocus: boolean;
 	removeMergeNotifsSettings: boolean;
+	diagnosticLogLevel: "ERROR" | "WARN" | "INFO" | "DEBUG";
 	//writingFile: boolean;
 	//syncQueue: boolean;
 }
@@ -163,6 +165,7 @@ const DEFAULT_SETTINGS: driveValues = {
 	blacklistPaths: [],
 	forceFocus: false,
 	removeMergeNotifsSettings: false,
+	diagnosticLogLevel: "INFO",
 	//writingFile: false,
 	//syncQueue: false,
 };
@@ -183,9 +186,11 @@ export default class driveSyncPlugin extends Plugin {
 	cloudFiles: string[] = [];
 	localFiles: string[] = [];
 	timer: any = null;
+	pendingDebouncePath: string | null = null;
 	alreadyRefreshing: boolean = false;
 	writingFile: boolean = false;
 	syncQueue: string[] = [];
+	diagnosticQueueIds: Map<string, string> = new Map();
 	isUploadingCurrentFile: boolean = false;
 	latestContentThatWasSynced: ArrayBuffer | null = null;
 	currentlyUploading: string | null = null; // to mitigate the issue of deleting recently created file while its being uploaded and gets overlaped with the auto-trash function call
@@ -207,6 +212,18 @@ export default class driveSyncPlugin extends Plugin {
 	adapter: FileSystemAdapter;
 	attachmentTrackingInitializationComplete: boolean = false;
 	layoutReady: boolean = false;
+	diagnostics: DiagnosticLogger;
+
+	logDiagnostic = (
+		level: "ERROR" | "WARN" | "INFO" | "DEBUG",
+		subsystem: string,
+		event: string,
+		fields: Record<string, unknown> = {}
+	) => {
+		if (this.diagnostics) {
+			void this.diagnostics.log(level, subsystem, event, fields);
+		}
+	};
 
 	completeAllPendingSyncs = async () => {
 		if (!this.app.workspace.layoutReady) {
@@ -262,6 +279,9 @@ export default class driveSyncPlugin extends Plugin {
 			new Notice(
 				"Please wait till the sync is complete before proceeding with anything else..."
 			);
+			this.logDiagnostic("INFO", "pending-sync", "replay-start", {
+				count: pendingSyncItems.length,
+			});
 		}
 
 		try {
@@ -271,6 +291,14 @@ export default class driveSyncPlugin extends Plugin {
 			); // to get the last modifiedTimes
 			this.completingPendingSync = true;
 			for (var item of pendingSyncItems) {
+				const operationId = randomUUID();
+				this.logDiagnostic("INFO", "pending-sync", "operation-start", {
+					opId: operationId,
+					action: item.action,
+					fileId: item.fileID,
+					path: finalNamesForFileIDMap.get(item.fileID!) || item.newFileName,
+					queuedAt: item.timeStamp,
+				});
 				let lastCloudUpdateTime = new Date(0);
 				let pendingSyncTime = new Date(item.timeStamp);
 				this.settings.filesList.forEach((file) => {
@@ -352,6 +380,12 @@ export default class driveSyncPlugin extends Plugin {
 				}
 				this.pendingSyncItems.shift();
 				await this.writeToPendingSyncFile();
+				this.logDiagnostic("INFO", "pending-sync", "operation-success", {
+					opId: operationId,
+					action: item.action,
+					fileId: item.fileID,
+					remaining: this.pendingSyncItems.length,
+				});
 				new Notice(
 					`Synced ${pendingSyncItems.indexOf(item) + 1}/${pendingSyncItems.length
 					} changes`
@@ -361,6 +395,10 @@ export default class driveSyncPlugin extends Plugin {
 				);
 			}
 		} catch (err) {
+			this.logDiagnostic("ERROR", "pending-sync", "replay-failed", {
+				error: err,
+				remaining: this.pendingSyncItems.length,
+			});
 			if (err.message.includes("404")) {
 				this.pendingSyncItems.shift();
 				await this.writeToPendingSyncFile();
@@ -379,6 +417,9 @@ export default class driveSyncPlugin extends Plugin {
 			);
 		}
 		this.completingPendingSync = false;
+		if (this.pendingSync) {
+			this.logDiagnostic("INFO", "pending-sync", "pending-state-cleared", {});
+		}
 		this.pendingSync = false;
 		await this.refreshAll();
 		await this.writeToVerboseLogFile("LOG: Exited completeAllPendingSyncs");
@@ -389,20 +430,26 @@ export default class driveSyncPlugin extends Plugin {
 			return;
 		}
 		try {
-			await this.writeToVerboseLogFile(
-				"LOG: Entering checkForConnectivity"
-			);
+			this.logDiagnostic("DEBUG", "connectivity", "probe-start", {
+				endpoint: "https://www.github.com/stravo1",
+				connected: this.connectedToInternet,
+			});
 			await fetch("https://www.github.com/stravo1", {
 				mode: "no-cors",
 			});
 
 			if (!this.connectedToInternet) {
+				this.logDiagnostic("INFO", "connectivity", "online", {});
 				new Notice("Connectivity re-established!");
 				this.connectedToInternet = true;
 				this.checkingForConnectivity = false;
 			}
 			await this.completeAllPendingSyncs();
 		} catch (err) {
+			this.logDiagnostic("WARN", "connectivity", "probe-failed", {
+				error: err,
+				retryAfterMs: 5000,
+			});
 			console.log("Checking for connectivity again after 5sec...");
 			if (this.connectedToInternet) {
 				console.log("error: " + err); // (currently fetch failed)
@@ -427,6 +474,7 @@ export default class driveSyncPlugin extends Plugin {
 			return;
 		}
 		if (!this.pendingSync) {
+			this.logDiagnostic("WARN", "sync", "pending-state-set", {});
 			this.pendingSync = true;
 			new Notice("ERROR: Something went wrong! Sync might be paused!");
 		}
@@ -756,7 +804,7 @@ export default class driveSyncPlugin extends Plugin {
 		}
 		await this.writeToVerboseLogFile("LOG: Exited refreshAll");
 	};
-	uploadNewNotesFile = async (newFile: TFile) => {
+	uploadNewNotesFile = async (newFile: TFile, operationId?: string) => {
 		if (this.haltAllOperations) {
 			return;
 		}
@@ -803,12 +851,21 @@ export default class driveSyncPlugin extends Plugin {
 			}
 
 			var buffer: any = await this.app.vault.readBinary(newFile);
+			this.logDiagnostic("INFO", "drive", "upload-start", {
+				opId: operationId,
+				path: newFile.path,
+			});
 			var id = await uploadFile(
 				this.settings.accessToken,
 				newFile.path,
 				buffer,
 				this.settings.vaultId
 			);
+			this.logDiagnostic("INFO", "drive", "upload-success", {
+				opId: operationId,
+				path: newFile.path,
+				fileId: id,
+			});
 
 			this.writingFile = false;
 			this.cloudFiles.push(newFile.path);
@@ -892,15 +949,31 @@ export default class driveSyncPlugin extends Plugin {
 							id = fileItem.id;
 						}
 					});
+					this.logDiagnostic("INFO", "drive", "download-start", {
+						path: file.path,
+						fileId: id,
+					});
 					var res = await getFile(this.settings.accessToken, id);
+					this.logDiagnostic("DEBUG", "drive", "download-response-received", {
+						path: file.path,
+						fileId: id,
+					});
 					// console.log("here", this.writingFile, res);
 
 					if (
 						this.syncQueue.length ||
 						// isBinaryFile ||
 						this.writingFile
-					)
+					) {
+						this.logDiagnostic("DEBUG", "sync", "download-ignored", {
+							path: file.path,
+							reason: this.syncQueue.length
+								? "sync-queue-not-empty"
+								: "writing-file",
+							queueLength: this.syncQueue.length,
+						});
 						return;
+					}
 
 					//console.log(this.syncQueue);
 					this.latestContentThatWasSynced = res[1];
@@ -914,6 +987,10 @@ export default class driveSyncPlugin extends Plugin {
 							await this.app.vault.createFolder(path);
 							await this.app.vault.modifyBinary(res[0], res[1]);
 						});
+					this.logDiagnostic("INFO", "drive", "download-success", {
+						path: file.path,
+						fileId: id,
+					});
 					// new Notice("Sync complete :)");
 				}
 			}
@@ -931,10 +1008,24 @@ export default class driveSyncPlugin extends Plugin {
 
 		await this.writeToVerboseLogFile("LOG: Entering emptySyncQueue");
 		let path = this.syncQueue.shift(); // this tells that, uptil this moment, all changes are being accounted for the 1st file in sync queue
+		const operationId = path ? this.diagnosticQueueIds.get(path) || randomUUID() : undefined;
+		if (path) {
+			this.logDiagnostic("INFO", "queue", "processing-start", {
+				opId: operationId,
+				path,
+				queueLength: this.syncQueue.length,
+			});
+		}
 		this.isUploadingCurrentFile = true; // this ensures only one upload operation is going on at a time
 
 		let file = this.app.vault.getAbstractFileByPath(path!);
 		if (!(file instanceof TFile)) {
+			this.logDiagnostic("WARN", "queue", "processing-skipped", {
+				opId: operationId,
+				path,
+				reason: "file-not-found",
+			});
+			if (path) this.diagnosticQueueIds.delete(path);
 			return;
 		}
 
@@ -944,15 +1035,42 @@ export default class driveSyncPlugin extends Plugin {
 				id = f.id;
 			}
 		});
-		if (file.extension == "md") await this.updateLastSyncMetaTag(file);
-		var buffer = await this.app.vault.readBinary(file);
-		await modifyFile(this.settings.accessToken, id, buffer);
-		await this.refreshFilesListInDriveAndStoreInSettings();
+		this.logDiagnostic("INFO", "drive", "modify-start", {
+			opId: operationId,
+			path: file.path,
+			fileId: id,
+		});
+		try {
+			if (file.extension == "md") await this.updateLastSyncMetaTag(file);
+			var buffer = await this.app.vault.readBinary(file);
+			await modifyFile(this.settings.accessToken, id, buffer);
+			this.logDiagnostic("INFO", "drive", "modify-success", {
+				opId: operationId,
+				path: file.path,
+				fileId: id,
+			});
+			await this.refreshFilesListInDriveAndStoreInSettings();
+		} catch (err) {
+			this.logDiagnostic("ERROR", "drive", "modify-failed", {
+				opId: operationId,
+				path: file.path,
+				fileId: id,
+				error: err,
+				queueLength: this.syncQueue.length,
+			});
+			throw err;
+		}
 
 		this.statusBarItem.classList.replace("sync_icon", "sync_icon_still");
 		setIcon(this.statusBarItem, "checkmark");
 
 		this.isUploadingCurrentFile = false;
+		this.diagnosticQueueIds.delete(file.path);
+		this.logDiagnostic("DEBUG", "queue", "processing-finished", {
+			opId: operationId,
+			path: file.path,
+			queueLength: this.syncQueue.length,
+		});
 		await this.writeToVerboseLogFile("LOG: Exited emptySyncQueue");
 	};
 
@@ -978,7 +1096,7 @@ export default class driveSyncPlugin extends Plugin {
 		}
 	};
 
-	uploadNewAttachment = async (e: TFile) => {
+	uploadNewAttachment = async (e: TFile, operationId?: string) => {
 		if (this.haltAllOperations) {
 			return;
 		}
@@ -1016,12 +1134,14 @@ export default class driveSyncPlugin extends Plugin {
 				);
 			}
 
+			this.logDiagnostic("INFO", "drive", "upload-start", { opId: operationId, path: e.path });
 			let id = await uploadFile(
 				this.settings.accessToken,
 				e.path,
 				buffer,
 				this.settings.vaultId
 			);
+			this.logDiagnostic("INFO", "drive", "upload-success", { opId: operationId, path: e.path, fileId: id });
 
 			this.currentlyUploading = null;
 			new Notice("Uploaded!");
@@ -1067,6 +1187,7 @@ export default class driveSyncPlugin extends Plugin {
 				`---\nlastSync: ${new Date().toString()}\n---\n` + content
 			);
 		}
+		this.logDiagnostic("DEBUG", "metadata", "lastSync-updated", { path: e.path, mtime: e.stat.mtime });
 		if (
 			this.settings.forceFocus &&
 			lastEditor &&
@@ -1118,6 +1239,9 @@ export default class driveSyncPlugin extends Plugin {
 				);
 			}
 		}
+		this.logDiagnostic("DEBUG", "pending-sync", "queue-persisted", {
+			count: this.pendingSyncItems.length,
+		});
 		await this.writeToVerboseLogFile("LOG: Exited writeToPendingSyncFile");
 	};
 	refreshFilesListInDriveAndStoreInSettings = async () => {
@@ -1135,11 +1259,14 @@ export default class driveSyncPlugin extends Plugin {
 			"LOG: Entering refreshFilesListInDriveAndStoreInSettings"
 		);
 		try {
+			this.logDiagnostic("DEBUG", "drive", "file-list-request", { reason: "refresh" });
 			this.settings.filesList = await getFilesList(
 				this.settings.accessToken,
 				this.settings.vaultId
 			);
+			this.logDiagnostic("DEBUG", "drive", "file-list-success", { count: this.settings.filesList.length });
 		} catch (err) {
+			this.logDiagnostic("ERROR", "drive", "file-list-failed", { error: err });
 			this.notifyError();
 			this.checkForConnectivity();
 			await this.writeToErrorLogFile(err);
@@ -1151,91 +1278,12 @@ export default class driveSyncPlugin extends Plugin {
 	};
 
 	writeToErrorLogFile = async (log: Error) => {
-		if (!this.app.workspace.layoutReady || !this.layoutReady) {
-			// Workspace is still loading, do nothing
-			return;
-		}
-		await this.writeToVerboseLogFile("LOG: Entering writeToErrorLogFile");
-		if (!this.settings.errorLoggingToFile) {
-			return;
-		}
-		let errorLogFile =
-			this.app.vault.getAbstractFileByPath(ERROR_LOG_FILE_NAME);
-		console.log(log.stack, "logging");
-
-		let content: string;
-
-		try {
-			if (errorLogFile instanceof TFile) {
-				content = !this.errorLoggingForTheFirstTimeInThisSession
-					? await this.app.vault.read(errorLogFile)
-					: "";
-				await this.app.vault.modify(
-					errorLogFile,
-					`${content}\n\n${new Date().toString()}-${log.name}-${log.message
-					}-${log.stack}`
-				);
-				this.errorLoggingForTheFirstTimeInThisSession = false;
-			} else {
-				try {
-					await this.app.vault.create(
-						ERROR_LOG_FILE_NAME,
-						`${new Date().toString()}-${log.name}-${log.message}-${log.stack
-						}`
-					);
-				} catch (err) {
-					console.log(
-						"CAUGHT: ERROR for ERROR LOGS: Probably during startup"
-					);
-				}
-			}
-		} catch (err) {
-			console.log(err);
-		}
-		await this.writeToVerboseLogFile("LOG: Exited writeToErrorLogFile");
+		this.logDiagnostic("ERROR", "plugin", "exception", { error: log });
 	};
 
 	writeToVerboseLogFile = async (log: string) => {
-		if (!this.app.workspace.layoutReady || !this.layoutReady) {
-			// Workspace is still loading, do nothing
-			return;
-		}
-		if (!this.settings.verboseLoggingToFile) {
-			return;
-		}
-		let verboseLogFile = this.app.vault.getAbstractFileByPath(
-			VERBOSE_LOG_FILE_NAME
-		);
-		console.log(log);
-
-		let content: string;
-
-		try {
-			if (verboseLogFile instanceof TFile) {
-				content = !this.verboseLoggingForTheFirstTimeInThisSession
-					? await this.app.vault.read(verboseLogFile)
-					: "";
-				await this.app.vault.modify(
-					verboseLogFile,
-					`${content}\n\n${log}`
-				);
-				// console.log("modified", log, `${content}\n\n${log}`);
-				this.verboseLoggingForTheFirstTimeInThisSession = false;
-			} else {
-				try {
-					await this.app.vault.create(
-						VERBOSE_LOG_FILE_NAME,
-						`${log}`
-					);
-				} catch (err) {
-					console.log(
-						"CAUGHT: ERROR for VERBOSE LOGS: Probably during startup"
-					);
-				}
-			}
-		} catch (err) {
-			console.log(err);
-		}
+		if (/\b(Entering|Exited|Exiting)\b/i.test(log)) return;
+		this.logDiagnostic("DEBUG", "legacy", log.slice(0, 160));
 	};
 
 	isInBlacklist = (file: TAbstractFile | string) => {
@@ -1267,6 +1315,20 @@ export default class driveSyncPlugin extends Plugin {
 		this.adapter = this.app.vault.adapter as FileSystemAdapter;
 		this.layoutReady = true;
 		await this.loadSettings();
+		this.diagnostics = new DiagnosticLogger(
+			this.app.vault.adapter,
+			() => this.settings.diagnosticLogLevel || "INFO",
+			{
+				fileForLevel: (level) =>
+					level === "ERROR" || level === "WARN"
+						? ERROR_LOG_FILE_NAME
+						: VERBOSE_LOG_FILE_NAME,
+			}
+		);
+		this.logDiagnostic("INFO", "plugin", "started", {
+			pluginVersion: this.manifest.version,
+			logLevel: this.settings.diagnosticLogLevel,
+		});
 
 		await this.writeToVerboseLogFile("LOG: getAccessToken");
 		var res: any = await getAccessToken(
@@ -1499,13 +1561,17 @@ export default class driveSyncPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(this.initFunction);
 		this.registerEvent(
 			this.app.vault.on("rename", async (newFile, oldpath) => {
-				if (ignoreFiles.includes(newFile.path)) {
+				if (ignoreFiles.includes(newFile.path) || isDiagnosticLogPath(newFile.path)) {
 					return;
 				}
+				const operationId = randomUUID();
+				this.logDiagnostic("DEBUG", "vault", "rename-event", { opId: operationId, path: newFile.path, oldPath: oldpath });
 				if (this.isInBlacklist(newFile)) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: newFile.path, reason: "blacklist" });
 					return;
 				}
 				if (this.completingPendingSync) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: newFile.path, reason: "pending-sync" });
 					await this.writeToVerboseLogFile(
 						"LOG: not renaming as pending sync is ongoing"
 					);
@@ -1520,6 +1586,7 @@ export default class driveSyncPlugin extends Plugin {
 							"ERROR: Connectivity lost, not renaming files to Google Drive..."
 						);
 						if (!this.cloudFiles.length) {
+								this.logDiagnostic("ERROR", "sync", "modify-ignored", { opId: operationId, path: e.path, reason: "cloud-file-list-empty", pendingSyncCount: this.pendingSyncItems.length });
 							console.log(
 								"FATAL ERROR: Nothing in cloudFiles...."
 							);
@@ -1606,7 +1673,7 @@ export default class driveSyncPlugin extends Plugin {
 					*/
 					if (!this.cloudFiles.includes(oldpath)) {
 						if (newFile instanceof TFile) {
-							this.uploadNewNotesFile(newFile);
+							this.uploadNewNotesFile(newFile, operationId);
 						}
 						return;
 					}
@@ -1627,11 +1694,13 @@ export default class driveSyncPlugin extends Plugin {
 
 					this.cloudFiles[this.cloudFiles.indexOf(reqFile)] =
 						newFile.path; // update the renamed file in cloudfiles
+					this.logDiagnostic("INFO", "drive", "rename-start", { opId: operationId, path: newFile.path, oldPath: oldpath, fileId: id });
 					await renameFile(
 						this.settings.accessToken,
 						id,
 						newFile.path
 					);
+					this.logDiagnostic("INFO", "drive", "rename-success", { opId: operationId, path: newFile.path, fileId: id });
 					if (newFile instanceof TFile) {
 						if (newFile.extension != "md") {
 							try {
@@ -1686,13 +1755,17 @@ export default class driveSyncPlugin extends Plugin {
 					// Workspace is still loading, do nothing
 					return;
 				}
-				if (ignoreFiles.includes(e.path)) {
+				if (ignoreFiles.includes(e.path) || isDiagnosticLogPath(e.path)) {
 					return;
 				}
+				const operationId = randomUUID();
+				this.logDiagnostic("DEBUG", "vault", "create-event", { opId: operationId, path: e.path, fileType: e instanceof TFile ? e.extension : "folder" });
 				if (this.isInBlacklist(e)) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: e.path, reason: "blacklist" });
 					return;
 				}
 				if (this.completingPendingSync) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: e.path, reason: "pending-sync" });
 					await this.writeToVerboseLogFile(
 						"LOG: not uploading as pending sync is ongoing"
 					);
@@ -1738,7 +1811,7 @@ export default class driveSyncPlugin extends Plugin {
 							await this.writeToVerboseLogFile(
 								"LOG: created attachment while online"
 							);
-							await this.uploadNewAttachment(e);
+							await this.uploadNewAttachment(e, operationId);
 						}
 					}
 				} catch (err) {
@@ -1751,13 +1824,16 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("delete", async (e) => {
-				if (ignoreFiles.includes(e.path)) {
+				if (ignoreFiles.includes(e.path) || isDiagnosticLogPath(e.path)) {
 					return;
 				}
+				const operationId = randomUUID();
+				this.logDiagnostic("DEBUG", "vault", "delete-event", { opId: operationId, path: e.path });
 				// if (this.isInBlacklist(e)) {
 				// 	return;
 				// }
 				if (this.completingPendingSync) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: e.path, reason: "pending-sync" });
 					await this.writeToVerboseLogFile(
 						"LOG: not deleting as pending sync is ongoing"
 					);
@@ -1818,10 +1894,20 @@ export default class driveSyncPlugin extends Plugin {
 					await this.writeToVerboseLogFile(
 						"LOG: deleting while online"
 					);
+					this.logDiagnostic("INFO", "drive", "delete-start", {
+						opId: operationId,
+						path: e.path,
+						fileId: id,
+					});
 					var successful = await deleteFile(
 						this.settings.accessToken,
 						id
 					);
+					this.logDiagnostic("INFO", "drive", "delete-result", {
+						opId: operationId,
+						path: e.path,
+						deleted: successful,
+					});
 					if (successful) new Notice("File deleted!"); // only when actual file from the drive was deleted
 
 					this.deletingList.splice(
@@ -1840,13 +1926,17 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("modify", async (e) => {
-				if (ignoreFiles.includes(e.path)) {
+				if (ignoreFiles.includes(e.path) || isDiagnosticLogPath(e.path)) {
 					return;
 				}
+				const operationId = randomUUID();
+				this.logDiagnostic("DEBUG", "vault", "modify-event", { opId: operationId, path: e.path, mtime: e instanceof TFile ? e.stat.mtime : undefined, size: e instanceof TFile ? e.stat.size : undefined });
 				if (this.isInBlacklist(e)) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: e.path, reason: "blacklist" });
 					return;
 				}
 				if (this.completingPendingSync) {
+					this.logDiagnostic("DEBUG", "sync", "event-ignored", { opId: operationId, path: e.path, reason: "pending-sync" });
 					await this.writeToVerboseLogFile(
 						"LOG: not modifying because pending sync"
 					);
@@ -1923,7 +2013,7 @@ export default class driveSyncPlugin extends Plugin {
 							await this.writeToVerboseLogFile(
 								"LOG: created file while online"
 							);
-							this.uploadNewNotesFile(e);
+							this.uploadNewNotesFile(e, operationId);
 						}
 						return;
 					}
@@ -1934,8 +2024,18 @@ export default class driveSyncPlugin extends Plugin {
 						"sync_icon"
 					);
 					setIcon(this.statusBarItem, "sync");
-					if (this.timer) clearTimeout(this.timer);
+					if (this.timer) {
+						this.logDiagnostic("DEBUG", "sync", "debounce-replaced", {
+							opId: operationId,
+							previousPath: this.pendingDebouncePath,
+							path: e.path,
+							delayMs: 2500,
+						});
+						clearTimeout(this.timer);
+					}
+					this.pendingDebouncePath = e.path;
 					this.timer = setTimeout(async () => {
+						this.pendingDebouncePath = null;
 						if (e instanceof TFile) {
 							if (this.settings.removeMergeNotifsSettings) {
 								let intervalId = setInterval(() => {
@@ -1991,8 +2091,13 @@ export default class driveSyncPlugin extends Plugin {
 							}
 						}
 
-						if (this.syncQueue.contains(e.path)) return;
-						else this.syncQueue.push(e.path);
+						if (this.syncQueue.contains(e.path)) {
+							this.logDiagnostic("DEBUG", "queue", "duplicate-ignored", { opId: operationId, path: e.path, queueLength: this.syncQueue.length });
+							return;
+						}
+						this.syncQueue.push(e.path);
+						this.diagnosticQueueIds.set(e.path, operationId);
+						this.logDiagnostic("INFO", "queue", "file-enqueued", { opId: operationId, path: e.path, queueLength: this.syncQueue.length });
 						await this.writeToVerboseLogFile(
 							"LOG: modifying file while online"
 						);
@@ -2007,7 +2112,10 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.workspace.on("file-open", async (file) => {
-				if (file?.extension == "md") this.getLatestContent(file!);
+				if (file?.extension == "md") {
+					this.logDiagnostic("DEBUG", "sync", "active-file-open", { path: file.path });
+					this.getLatestContent(file);
+				}
 			})
 		);
 
@@ -2236,24 +2344,14 @@ class syncSettings extends PluginSettingTab {
 		}
 
 		new Setting(containerEl)
-			.setName("Enable Error logging")
-			.setDesc("Error logs will appear in a .md file")
-			.addToggle((toggle) => {
-				toggle.setValue(this.plugin.settings.errorLoggingToFile);
-				toggle.onChange((val) => {
-					this.plugin.settings.errorLoggingToFile = val;
-					this.plugin.saveSettings();
-				});
-			});
-
-		new Setting(containerEl)
-			.setName("Enable Verbose logging")
-			.setDesc("Verbose logs will appear in a .md file")
-			.addToggle((toggle) => {
-				toggle.setValue(this.plugin.settings.verboseLoggingToFile);
-				toggle.onChange((val) => {
-					this.plugin.settings.verboseLoggingToFile = val;
-					this.plugin.saveSettings();
+			.setName("Diagnostic log level")
+			.setDesc("ERROR/WARN go to error-log-gdrive-plugin.md; INFO/DEBUG go to verbose-log-gdrive-plugin.md.")
+			.addDropdown((dropdown) => {
+				for (const level of ["ERROR", "WARN", "INFO", "DEBUG"]) dropdown.addOption(level, level);
+				dropdown.setValue(this.plugin.settings.diagnosticLogLevel || "INFO");
+				dropdown.onChange(async (value: "ERROR" | "WARN" | "INFO" | "DEBUG") => {
+					this.plugin.settings.diagnosticLogLevel = value;
+					await this.plugin.saveSettings();
 				});
 			});
 		/* set refresh token input box */
