@@ -1586,7 +1586,7 @@ export default class driveSyncPlugin extends Plugin {
 							"ERROR: Connectivity lost, not renaming files to Google Drive..."
 						);
 						if (!this.cloudFiles.length) {
-								this.logDiagnostic("ERROR", "sync", "modify-ignored", { opId: operationId, path: e.path, reason: "cloud-file-list-empty", pendingSyncCount: this.pendingSyncItems.length });
+								this.logDiagnostic("ERROR", "sync", "rename-ignored", { opId: operationId, path: newFile.path, reason: "cloud-file-list-empty", pendingSyncCount: this.pendingSyncItems.length });
 							console.log(
 								"FATAL ERROR: Nothing in cloudFiles...."
 							);

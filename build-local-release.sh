@@ -12,14 +12,14 @@ if [ -z "$engine" ]; then
 fi
 image=obsidian-gdrive-sync-build:node20.20.2
 mkdir -p "$output_dir"
-"$engine" build -f "$repo_dir/Containerfile" -t "$image" "$repo_dir"
 if [ "$engine" = podman ]; then
-	user_args="--userns=keep-id --user $(id -u):$(id -g)"
+	set -- --userns=keep-id --http-proxy=false
+	"$engine" build --http-proxy=false -f "$repo_dir/Containerfile" -t "$image" "$repo_dir"
 else
-	user_args="--user $(id -u):$(id -g)"
+	set --
+	"$engine" build -f "$repo_dir/Containerfile" -t "$image" "$repo_dir"
 fi
-# shellcheck disable=SC2086
-"$engine" run --rm $user_args \
+"$engine" run --rm "$@" --user "$(id -u):$(id -g)" \
 	-v "$repo_dir:/src:ro,Z" \
 	-v "$output_dir:/out:rw,Z" \
 	-w /tmp "$image" sh -eu -c '
