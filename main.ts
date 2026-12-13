@@ -1,3 +1,4 @@
+import { FileDebounce } from "./file-debounce";
 import {
 	App,
 	Modal,
@@ -185,8 +186,8 @@ export default class driveSyncPlugin extends Plugin {
 	settings: driveValues;
 	cloudFiles: string[] = [];
 	localFiles: string[] = [];
-	timer: any = null;
-	pendingDebouncePath: string | null = null;
+	private readonly fileDebounce = new FileDebounce<TAbstractFile>(2500);
+	private unloaded = false;
 	alreadyRefreshing: boolean = false;
 	writingFile: boolean = false;
 	syncQueue: string[] = [];
@@ -1824,6 +1825,12 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("delete", async (e) => {
+				if (this.fileDebounce.cancel(e)) {
+					this.logDiagnostic("DEBUG", "sync", "debounce-cancelled", {
+						path: e.path,
+						reason: "deleted",
+					});
+				}
 				if (ignoreFiles.includes(e.path) || isDiagnosticLogPath(e.path)) {
 					return;
 				}
@@ -2024,18 +2031,8 @@ export default class driveSyncPlugin extends Plugin {
 						"sync_icon"
 					);
 					setIcon(this.statusBarItem, "sync");
-					if (this.timer) {
-						this.logDiagnostic("DEBUG", "sync", "debounce-replaced", {
-							opId: operationId,
-							previousPath: this.pendingDebouncePath,
-							path: e.path,
-							delayMs: 2500,
-						});
-						clearTimeout(this.timer);
-					}
-					this.pendingDebouncePath = e.path;
-					this.timer = setTimeout(async () => {
-						this.pendingDebouncePath = null;
+					// The vault object survives a rename, so the callback uses its current path.
+					const replaced = this.fileDebounce.schedule(e, async () => {
 						if (e instanceof TFile) {
 							if (this.settings.removeMergeNotifsSettings) {
 								let intervalId = setInterval(() => {
@@ -2091,6 +2088,10 @@ export default class driveSyncPlugin extends Plugin {
 							}
 						}
 
+						if (this.unloaded || this.app.vault.getAbstractFileByPath(e.path) !== e) {
+							this.writingFile = false;
+							return;
+						}
 						if (this.syncQueue.contains(e.path)) {
 							this.logDiagnostic("DEBUG", "queue", "duplicate-ignored", { opId: operationId, path: e.path, queueLength: this.syncQueue.length });
 							return;
@@ -2102,7 +2103,15 @@ export default class driveSyncPlugin extends Plugin {
 							"LOG: modifying file while online"
 						);
 						this.writingFile = false;
-					}, 2500);
+					});
+					if (replaced) {
+						this.logDiagnostic("DEBUG", "sync", "debounce-replaced", {
+							opId: operationId,
+							previousPath: e.path,
+							path: e.path,
+							delayMs: 2500,
+						});
+					}
 				} catch (err) {
 					await this.notifyError();
 					await this.checkForConnectivity();
@@ -2287,7 +2296,10 @@ export default class driveSyncPlugin extends Plugin {
 		});
 	}
 
-	onunload() { }
+	onunload() {
+		this.unloaded = true;
+		this.fileDebounce.dispose();
+	}
 
 	async loadSettings() {
 		this.settings = Object.assign(
