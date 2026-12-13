@@ -1303,7 +1303,7 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.logDiagnostic("INFO", "plugin", "started", {
 			pluginVersion: this.manifest.version,
-			buildVersion: "0.9.9-rc-01.2+diag.2",
+			buildVersion: "0.9.10",
 			logLevel: this.settings.diagnosticLogLevel,
 		});
 
