@@ -13,7 +13,7 @@ import {
 	EditorPosition,
 } from "obsidian";
 
-import axios from "axios";
+import { getAccessToken } from "./access-token";
 import ShortUniqueId from "short-unique-id";
 import { DiagnosticLogger, isDiagnosticLogPath } from "./diagnostic-logger";
 import {
@@ -79,31 +79,6 @@ function compare(a: Uint8Array, b: Uint8Array) {
 	}
 	return true;
 }
-
-const getAccessToken = async (
-	refreshToken: string,
-	refreshAccessTokenURL: string,
-	showError: boolean = false
-) => {
-	var response;
-	await axios
-		.post(refreshAccessTokenURL, {
-			refreshToken,
-		})
-		.then((res) => {
-			response = res.data;
-		})
-		.catch((err) => {
-			if ((err.code = "ERR_NETWORK") && showError) {
-				new Notice("Oops! Network error :(");
-				new Notice("Or maybe no refresh token provided?", 5000);
-				response = "network_error";
-			} else {
-				response = "error";
-			}
-		});
-	return response;
-};
 
 // inital idea from : https://github.com/stravo1/obsidian-gdrive-sync/commit/55d1c05e06ead00f9a9b86f0b8a8c0a821ce68f3
 // thanks to https://github.com/RedMarbles1 for the contribution
