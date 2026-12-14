@@ -1,0 +1,100 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [patched]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [patched]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing release tag (X.Y.Z). Leave empty for CI only.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+    outputs:
+      release_tag: ${{ steps.source.outputs.release_tag }}
+    steps:
+      - name: Validate release request
+        id: source
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && ( -n $INPUT_TAG || $GITHUB_REF_TYPE == tag ) ]]; then
+            if [[ $GITHUB_REF != refs/heads/patched ]]; then
+              echo "::error::Dispatch release builds from patched."
+              exit 1
+            fi
+          fi
+          if [[ -n $RELEASE_TAG ]]; then
+            if [[ ! $RELEASE_TAG =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tags must have the form X.Y.Z."
+              exit 1
+            fi
+            echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+              echo "ref=refs/tags/$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.source.outputs.ref || github.sha }}
+          fetch-depth: ${{ steps.source.outputs.release_tag != '' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Verify release source
+        if: steps.source.outputs.release_tag != ''
+        run: |
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/patched
+          jq -e --arg tag "$RELEASE_TAG" \
+            '.version == $tag and .id == "obsidian-gdrive-sync"' manifest.json
+
+      - name: Test and build in Docker
+        env:
+          CONTAINER_ENGINE: docker
+        run: ./build-local-release.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.source.outputs.release_tag != ''
+        with:
+          name: plugin-release
+          if-no-files-found: error
+          path: |
+            dist/local-release/main.js
+            dist/local-release/manifest.json
+            dist/local-release/styles.css
+
+  release:
+    if: github.repository == 'deaDleSs-balLoon/obsidian-gdrive-sync' && needs.build.outputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.build.outputs.release_tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plugin-release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: |
+          for asset in main.js manifest.json styles.css; do
+            test -s "$asset"
+          done
+          gh release create "$RELEASE_TAG" main.js manifest.json styles.css \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --generate-notes
